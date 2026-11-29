@@ -5,6 +5,7 @@ early detection of rotor imbalance in industrial motors.
 Run with:  streamlit run app.py
 """
 import io
+import time
 
 import numpy as np
 import pandas as pd
@@ -12,6 +13,7 @@ import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
+import digikey as dk
 import market as mk
 import sensor_model as sm
 
@@ -409,6 +411,49 @@ with tabs[8]:
                 f"*Application* settings in the sidebar (speed {P['rpm_min']:.0f}–{P['rpm_max']:.0f} rpm, ±{P['amax_g']:.0f} g, "
                 f"{P['temp_c']:.0f} °C, U = {P['u_gmm']:.0f} g·mm). Specs and prices: manufacturer pages and distributors, "
                 f"snapshot {mk.SNAPSHOT_DATE} – use the live links to check today's price and stock.")
+    # ---- live Digi-Key data (optional) ---------------------------------------
+    try:
+        creds = dk.credentials(st.secrets)
+    except Exception:
+        creds = dk.credentials(None)
+    live, live_time, live_err = {}, None, None
+    if creds:
+        cid, csec, sandbox = creds
+
+        @st.cache_data(ttl=6 * 3600, show_spinner="Fetching live prices from Digi-Key…")
+        def _dk_prices(queries: tuple, sandbox: bool, _cid: str, _sec: str):
+            cl = dk.DigiKeyClient(_cid, _sec, sandbox=sandbox)
+            out = {}
+            for q in queries:
+                try:
+                    p_ = dk.pick_match(cl.keyword_search(q, limit=10), q)
+                    out[q] = dk.product_summary(p_) if p_ else {"error": "not found"}
+                except dk.DigiKeyError as e:
+                    if "connect" in str(e) or "credentials" in str(e):
+                        raise          # not cached: retried on the next visit
+                    out[q] = {"error": str(e)}
+            return out, time.strftime("%d %b %Y %H:%M UTC", time.gmtime())
+
+        try:
+            live, live_time = _dk_prices(tuple(p_["dk_query"] for p_ in mk.PARTS), sandbox, cid, csec)
+            n_ok = sum(1 for v in live.values() if not v.get("error"))
+            if n_ok == 0:
+                live_err = next(iter(live.values())).get("error")
+        except Exception as e:  # noqa: BLE001
+            live_err = str(e)
+        cA, cB = st.columns([4, 1])
+        if live_err:
+            cA.warning(f"Digi-Key API unavailable ({live_err}) – showing the {mk.SNAPSHOT_DATE} snapshot.")
+        else:
+            cA.success(f"🟢 Live prices, stock and status from the Digi-Key API{' (sandbox)' if sandbox else ''} – "
+                       f"fetched {live_time}, refreshed every 6 h. {n_ok}/{len(mk.PARTS)} parts matched.")
+        if cB.button("Refresh now"):
+            _dk_prices.clear()
+            st.rerun()
+    else:
+        st.info(f"⚪ Prices are the {mk.SNAPSHOT_DATE} snapshot. Add Digi-Key API keys (Streamlit secrets → "
+                "`[digikey] client_id / client_secret`) to switch on live prices, stock and part discovery.")
+
     c1, c2, c3, c4 = st.columns(4)
     budget = c1.slider("Budget per measurement point (USD)", 5, 200, 50, 5)
     w_perf = c2.slider("Priority: performance", 0, 10, 6)
@@ -416,8 +461,51 @@ with tabs[8]:
     w_int = c4.slider("Priority: easy integration (ESP32, 3-axis)", 0, 10, 4)
     only_active = st.toggle("Hide parts that are end-of-life", value=False)
 
+    # ---- discovery of further parts on Digi-Key -------------------------------
+    extra_parts = []
+    if creds and not live_err:
+        with st.expander("🔎 Discover more accelerometers on Digi-Key", expanded=False):
+            st.markdown("Search Digi-Key's catalogue. Range, bandwidth, axes and temperature are read from Digi-Key's "
+                        "parameters and pre-screened against our application. Noise density is not a Digi-Key field: "
+                        "type it in from the datasheet to add a part to the ranking.")
+            d1, d2, d3 = st.columns([3, 1, 1])
+            kw = d1.text_input("Keywords", "accelerometer vibration 3 axis digital")
+            lim = d2.slider("Results", 10, 50, 25, 5)
+            instock = d3.toggle("In stock only", value=True)
+
+            @st.cache_data(ttl=6 * 3600, show_spinner="Searching Digi-Key…")
+            def _dk_discover(kw: str, lim: int, instock: bool, sandbox: bool, _cid: str, _sec: str):
+                cl = dk.DigiKeyClient(_cid, _sec, sandbox=sandbox)
+                resp = cl.keyword_search(kw, limit=lim, in_stock=instock)
+                return [dk.discovered_part(p_) for p_ in (resp.get("Products") or [])]
+
+            if st.button("Search Digi-Key"):
+                try:
+                    st.session_state["dk_found"] = _dk_discover(kw, lim, instock, creds[2], creds[0], creds[1])
+                except Exception as e:  # noqa: BLE001
+                    st.error(f"Search failed: {e}")
+            found = [f for f in st.session_state.get("dk_found", []) if f["part"] not in {p_["dk_query"] for p_ in mk.PARTS}]
+            if found:
+                f_hi = 10 * P["rpm_max"] / 60
+                df = pd.DataFrame([{
+                    "Part": f["part"], "Maker": f["maker"], "Range (±g)": f["range_g"], "Bandwidth (Hz)": f["bw_hz"],
+                    "Axes": f["axes"], "Max T (°C)": f["tmax"], "Status": f["status"], "Price qty 1 (USD)": f["price_usd"],
+                    "Stock": f["stock"],
+                    "Pre-screen": "✅" if (f["range_g"] or 0) >= P["amax_g"] and (f["bw_hz"] or 0) >= f_hi
+                    and (f["tmax"] or 0) >= P["temp_c"] + 10 and f["status"] == "Active" else "❌",
+                    "Noise (µg/√Hz) from datasheet": np.nan} for f in found])
+                ed = st.data_editor(df, hide_index=True, width="stretch", key="dk_editor",
+                                    disabled=[c for c in df.columns if not c.startswith("Noise")],
+                                    column_config={"Noise (µg/√Hz) from datasheet": st.column_config.NumberColumn(
+                                        min_value=1.0, max_value=5000.0, step=0.5,
+                                        help="Noise spectral density from the part's datasheet")})
+                noise_by = {r_["Part"]: r_["Noise (µg/√Hz) from datasheet"] for _, r_ in ed.iterrows()}
+                extra_parts = mk.discovered_to_parts(found, noise_by)
+                if extra_parts:
+                    st.caption(f"{len(extra_parts)} discovered part(s) added to the ranking below.")
+
     rows = []
-    for part in mk.PARTS:
+    for part in [mk.with_live(p_, live.get(p_["dk_query"])) for p_ in mk.PARTS] + extra_parts:
         if only_active and part["status"] != "Active":
             continue
         ev = mk.evaluate(part, P)
@@ -466,6 +554,8 @@ with tabs[8]:
                     "Range (±g)": p_["range_g"], "Noise (µg/√Hz)": p_["noise"], "Bandwidth (Hz)": p_["bw_hz"],
                     "Axes": p_["axes"], "Interface": p_["interface"], "Max T (°C)": p_["tmax"], "Status": p_["status"],
                     "Cost / point (USD)": None if e_["cost"] is None else round(e_["cost"], 2),
+                    "Price source": p_.get("price_source", "Digi-Key live" if p_ in extra_parts else "snapshot"),
+                    "Digi-Key stock": p_.get("stock"),
                     "1X SNR (dB)": round(e_["snr"], 1), "Vel. noise (mm/s)": round(e_["vel"], 3),
                     "Checks passed": f"{e_['n_pass']}/{len(e_['checks'])}"})
     st.dataframe(pd.DataFrame(tab), hide_index=True, width="stretch")
@@ -493,4 +583,5 @@ with tabs[8]:
             cc = st.columns([2, 1])
             cc[0].markdown(f"{p_['notes']}\n\n" + "  \n".join(f"{'✅' if v else '❌'} {k}" for k, v in e_["checks"].items()))
             links = mk.search_links(p_["part"])
-            cc[1].markdown(f"[Manufacturer page]({p_['source']})  \n" + "  \n".join(f"[{k} search]({v})" for k, v in links.items()))
+            cc[1].markdown((f"[Digi-Key product page]({p_['dk_url']})  \n" if p_.get("dk_url") else "") +
+                           f"[Manufacturer page]({p_['source']})  \n" +"  \n".join(f"[{k} search]({v})" for k, v in links.items()))
